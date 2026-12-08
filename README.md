@@ -22,13 +22,27 @@ Outil de sauvegarde avec interface graphique (Rust + egui). Copie vos dossiers e
 
 ### Binaires précompilés (recommandé)
 
-Télécharger l'archive de la [dernière release](https://github.com/laxe4k/BackupFolders/releases/latest) pour votre plateforme :
+Chaque [release](https://github.com/laxe4k/BackupFolders/releases/latest) fournit une version **installable** et une version **portable** :
 
-- Windows : `backupfolders-windows-x64.zip` → `BackupFolders.exe`
-- Linux : `backupfolders-linux-x64.tar.gz`
-- macOS : `backupfolders-macos-*.tar.gz`
+| Plateforme | Installable | Portable |
+|---|---|---|
+| Windows x64 | `backupfolders-windows-x64-setup.exe` (sans droits admin) | `backupfolders-windows-x64-portable.exe` |
+| Linux x64 / arm64 | `backupfolders-linux-*.deb` | `backupfolders-linux-*.AppImage` |
+| macOS Apple Silicon / Intel | `backupfolders-macos-*.pkg` (installe dans `/Applications`) | `backupfolders-macos-*.dmg` (glisser l'app où vous voulez) |
 
-Extraire l'archive et lancer l'exécutable. Sur Windows, l'icône de l'application est intégrée (`assets/logo.ico`).
+Pas d'archive à extraire : chaque fichier se lance ou s'installe directement. Sous Linux, rendre l'AppImage exécutable (`chmod +x backupfolders-linux-*.AppImage`).
+
+En version portable sous Windows, la configuration reste à côté de l'exécutable ; en version installée elle est dans `%APPDATA%\BackupFolders`.
+
+> macOS : l'appli n'est pas notarisée. Au premier lancement, clic droit → **Ouvrir** (ou `xattr -dr com.apple.quarantine "/Applications/Backup Folders.app"`).
+
+### Mises à jour automatiques
+
+Au démarrage, l'appli vérifie la dernière release GitHub (désactivable dans le panneau latéral) et télécharge la mise à jour adaptée à son type d'installation :
+
+- **Portable (`.exe`, `.AppImage`) et macOS (`.app`)** : le fichier est remplacé tout de suite, la nouvelle version démarre au prochain lancement (ou via le bouton « Redémarrer ») ;
+- **Windows installé** : l'installeur se lance en silencieux à la fermeture de l'appli (ou via « Installer et redémarrer ») ;
+- **Linux .deb** : « Installer et redémarrer » lance `pkexec dpkg -i` (mot de passe administrateur).
 
 ### Depuis les sources
 

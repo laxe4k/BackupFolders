@@ -14,8 +14,10 @@ use std::sync::mpsc;
 use std::thread;
 use walkdir::WalkDir;
 
+mod update;
+
 const APP_NAME: &str = "Backup Folders";
-const APP_VERSION: &str = "3.1.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONFIG_FILE: &str = "backup_config.json";
 const DEFAULT_COMPRESSION: &str = "5 - Normale";
 
@@ -30,11 +32,24 @@ const MUTED: Color32 = Color32::from_rgb(136, 144, 158);
 const WARN: Color32 = Color32::from_rgb(251, 191, 36);
 const ERR: Color32 = Color32::from_rgb(248, 113, 113);
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 struct Config {
     backup_dir: String,
     folders: Vec<String>,
     compression: String, // ex: "5 - Normale"
+    auto_update: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            backup_dir: String::new(),
+            folders: Vec::new(),
+            compression: DEFAULT_COMPRESSION.to_string(),
+            auto_update: true,
+        }
+    }
 }
 
 const COMPRESSION_LEVELS: &[(&str, i32)] = &[
@@ -53,6 +68,23 @@ enum WorkerMsg {
     Done(Result<(), String>),
 }
 
+enum UpdateMsg {
+    UpToDate,
+    Downloading(String),
+    Progress(f32),
+    Ready(String, update::Pending),
+    Failed(String),
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading { version: String, progress: f32 },
+    Ready { version: String, pending: update::Pending },
+    Failed(String),
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Folders,
@@ -67,6 +99,9 @@ struct BackupApp {
     progress: f32,
     log: String,
     tab: Tab,
+    install_kind: update::InstallKind,
+    update_state: UpdateState,
+    update_rx: Option<mpsc::Receiver<UpdateMsg>>,
 }
 
 // ════════════════════════════════════════════════════════════════════════════════
@@ -122,6 +157,35 @@ fn caption(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).strong().size(11.5).color(MUTED));
 }
 
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Interrupteur on/off animé, aux couleurs de l'appli.
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+    });
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool(resp.id, *on);
+        let off_bg = if resp.hovered() { Color32::from_rgb(46, 53, 68) } else { Color32::from_rgb(34, 39, 50) };
+        let bg = mix(off_bg, ACCENT, t);
+        let stroke = Stroke::new(1.0_f32, mix(BORDER, ACCENT, t));
+        let r = rect.height() / 2.0;
+        let painter = ui.painter();
+        painter.rect(rect, r, bg, stroke);
+        let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+        painter.circle_filled(egui::pos2(x, rect.center().y), r - 4.0, mix(MUTED, Color32::WHITE, t));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 // ════════════════════════════════════════════════════════════════════════════════
 // App
 // ════════════════════════════════════════════════════════════════════════════════
@@ -137,7 +201,8 @@ impl BackupApp {
         {
             config.compression = DEFAULT_COMPRESSION.to_string();
         }
-        Self {
+        let auto_update = config.auto_update;
+        let mut app = Self {
             config,
             rx: None,
             running: false,
@@ -145,6 +210,148 @@ impl BackupApp {
             progress: 0.0,
             log: String::new(),
             tab: Tab::Folders,
+            install_kind: update::install_kind(),
+            update_state: UpdateState::Idle,
+            update_rx: None,
+        };
+        // Pas de mise à jour auto sur un build de dev (cargo run).
+        if auto_update && !cfg!(debug_assertions) {
+            app.start_update();
+        }
+        app
+    }
+
+    // ── Mises à jour ──
+
+    /// Vérifie, télécharge et prépare la mise à jour en arrière-plan.
+    fn start_update(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Ready { .. }
+        ) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = UpdateState::Checking;
+        let kind = self.install_kind;
+        thread::spawn(move || {
+            let result = (|| {
+                let Some(rel) = update::check(kind)? else {
+                    return Ok(None);
+                };
+                let version = rel.version.to_string();
+                let _ = tx.send(UpdateMsg::Downloading(version.clone()));
+                let file = update::download(&rel, |p| {
+                    let _ = tx.send(UpdateMsg::Progress(p));
+                })?;
+                let pending = update::prepare(kind, &file)?;
+                Ok::<_, String>(Some((version, pending)))
+            })();
+            let _ = tx.send(match result {
+                Ok(None) => UpdateMsg::UpToDate,
+                Ok(Some((v, p))) => UpdateMsg::Ready(v, p),
+                Err(e) => UpdateMsg::Failed(e),
+            });
+        });
+    }
+
+    fn drain_update(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        while let Ok(msg) = rx.try_recv() {
+            self.update_state = match msg {
+                UpdateMsg::UpToDate => UpdateState::UpToDate,
+                UpdateMsg::Downloading(version) => UpdateState::Downloading { version, progress: 0.0 },
+                UpdateMsg::Progress(p) => match std::mem::replace(&mut self.update_state, UpdateState::Idle) {
+                    UpdateState::Downloading { version, .. } => UpdateState::Downloading { version, progress: p },
+                    other => other,
+                },
+                UpdateMsg::Ready(version, pending) => UpdateState::Ready { version, pending },
+                UpdateMsg::Failed(e) => UpdateState::Failed(e),
+            };
+        }
+    }
+
+    fn restart_for_update(&mut self) {
+        let UpdateState::Ready { pending, .. } = &self.update_state else { return };
+        match update::finish(pending, true) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => self.update_state = UpdateState::Failed(e),
+        }
+    }
+
+    fn ui_update_status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut check = false;
+            match &self.update_state {
+                UpdateState::Idle => {
+                    check = ui.link(muted("Rechercher des mises à jour").small()).clicked();
+                }
+                UpdateState::Checking => {
+                    ui.add(egui::Spinner::new().size(10.0));
+                    ui.label(muted("Recherche de mises à jour…").small());
+                }
+                UpdateState::UpToDate => {
+                    ui.label(RichText::new("✔ À jour").small().color(ACCENT));
+                    check = ui.link(muted("· vérifier").small()).clicked();
+                }
+                UpdateState::Downloading { version, progress } => {
+                    ui.add(egui::Spinner::new().size(10.0));
+                    ui.label(muted(format!("Téléchargement v{version}… {:.0}%", progress * 100.0)).small());
+                }
+                UpdateState::Ready { version, .. } => {
+                    ui.label(RichText::new(format!("⬆ v{version} prête")).small().color(ACCENT));
+                }
+                UpdateState::Failed(e) => {
+                    ui.label(RichText::new("⚠ Mise à jour impossible").small().color(WARN))
+                        .on_hover_text(e);
+                    check = ui.link(muted("· réessayer").small()).clicked();
+                }
+            }
+            if check {
+                self.start_update();
+            }
+        });
+    }
+
+    fn ui_update_banner(&mut self, ctx: &egui::Context) {
+        let UpdateState::Ready { version, pending } = &self.update_state else { return };
+        let (msg, button) = match pending {
+            update::Pending::Relaunch => (
+                format!("⬆  Backup Folders v{version} est installée — redémarrez pour l'utiliser."),
+                "Redémarrer",
+            ),
+            update::Pending::RunInstaller(_) => (
+                format!("⬆  Backup Folders v{version} est prête — elle sera installée à la fermeture."),
+                "Installer et redémarrer",
+            ),
+            update::Pending::InstallDeb(_) => (
+                format!("⬆  Backup Folders v{version} est disponible (mot de passe administrateur requis)."),
+                "Installer et redémarrer",
+            ),
+        };
+        let mut restart = false;
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(ACCENT_DIM)
+                    .inner_margin(egui::Margin::symmetric(16.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(msg).color(Color32::WHITE));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = egui::Button::new(RichText::new(button).strong().color(BG)).fill(ACCENT);
+                        restart = ui
+                            .add_enabled(!self.running, btn)
+                            .on_disabled_hover_text("Attendez la fin du backup")
+                            .clicked();
+                    });
+                });
+            });
+        if restart {
+            self.restart_for_update();
         }
     }
 
@@ -282,7 +489,9 @@ impl BackupApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(APP_NAME).strong().size(18.0));
-                ui.label(muted(format!("v{APP_VERSION} · Axioneer")).small());
+                ui.label(
+                    muted(format!("v{APP_VERSION} {} · Axioneer", self.install_kind.label())).small(),
+                );
             });
         });
         ui.add_space(8.0);
@@ -336,6 +545,32 @@ impl BackupApp {
                         save_config(&self.config);
                     }
                 }
+            });
+
+        // Mises à jour
+        caption(ui, "MISES À JOUR");
+        egui::Frame::none()
+            .fill(ROW)
+            .rounding(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 46.0).max(60.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Automatiques").color(Color32::WHITE));
+                        self.ui_update_status(ui);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if toggle(ui, &mut self.config.auto_update)
+                            .on_hover_text("Vérifier et installer les mises à jour au démarrage")
+                            .changed()
+                        {
+                            save_config(&self.config);
+                        }
+                    });
+                });
             });
 
         // Bas du panneau : statut, progression, bouton
@@ -494,6 +729,7 @@ impl BackupApp {
 impl eframe::App for BackupApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker();
+        self.drain_update();
 
         // Drag & drop de dossiers
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -520,6 +756,8 @@ impl eframe::App for BackupApp {
                     .inner_margin(16.0),
             )
             .show(ctx, |ui| self.ui_side(ui));
+
+        self.ui_update_banner(ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -548,6 +786,15 @@ impl eframe::App for BackupApp {
 
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Windows (installée) : la mise à jour téléchargée s'installe à la fermeture.
+        if let UpdateState::Ready { pending: pending @ update::Pending::RunInstaller(_), .. } =
+            &self.update_state
+        {
+            let _ = update::finish(pending, false);
+        }
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════════
@@ -556,7 +803,13 @@ impl eframe::App for BackupApp {
 
 #[cfg(windows)]
 fn config_path() -> PathBuf {
-    // Windows : config à côté de l'exécutable (comportement historique).
+    // Version installée : %APPDATA%\BackupFolders (le dossier d'install appartient à l'installeur).
+    if update::install_kind() == update::InstallKind::WindowsInstaller {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("BackupFolders").join(CONFIG_FILE);
+        }
+    }
+    // Version portable : config à côté de l'exécutable (comportement historique).
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -913,6 +1166,7 @@ fn main() {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{} v{}", APP_NAME, APP_VERSION))
+            .with_app_id("backupfolders") // = StartupWMClass du .desktop (Linux)
             .with_inner_size([940.0, 620.0])
             .with_min_inner_size([780.0, 480.0])
             .with_drag_and_drop(true)
