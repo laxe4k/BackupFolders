@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Backup Folders
+Comment=Sauvegarde de dossiers en archive 7z
+Exec=backupfolders
+Icon=backupfolders
+Terminal=false
+Categories=Utility;Archiving;
+StartupWMClass=backupfolders
